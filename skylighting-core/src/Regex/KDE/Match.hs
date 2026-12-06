@@ -15,8 +15,8 @@ import qualified Data.ByteString.UTF8 as U
 import Data.Char (toLower)
 import qualified Data.Set as Set
 import Data.Set (Set)
-import Data.Bits (shiftL, (.|.))
-import Data.Word (Word8)
+import Data.Bits (shiftL, shiftR, (.|.))
+import Data.Word (Word8, Word64)
 import Regex.KDE.Regex
 import qualified Data.IntMap.Strict as M
 #if !MIN_VERSION_base(4,11,0)
@@ -35,23 +35,36 @@ import Data.Semigroup ((<>))
 -- backtracking matcher like PCRE would find the matches, so the
 -- preferred match is always the one with the smallest path.
 
--- A sequence of binary choices, packed into an Integer (most recent
--- choice in the least significant bit) together with its length.
--- Compared lexicographically as a bit sequence, with a proper prefix
--- ordered before its extensions.
-data Path = Path !Integer !Int
+-- A sequence of binary choices, packed into a word (or an Integer,
+-- once it is longer than 64) with the most recent choice in the least
+-- significant bit, together with its length.  Compared
+-- lexicographically as a bit sequence, with a proper prefix ordered
+-- before its extensions.
+data Path = Path !Word64 !Int
+          | BigPath !Integer !Int
   deriving (Show, Eq)
 
 instance Ord Path where
-  compare (Path i1 l1) (Path i2 l2) =
-    compare (i1 `shiftL` max 0 (l2 - l1)) (i2 `shiftL` max 0 (l1 - l2))
+  compare (Path w1 l1) (Path w2 l2) =
+    compare (w1 `shiftR` max 0 (l1 - l2)) (w2 `shiftR` max 0 (l2 - l1))
       <> compare l1 l2
+  compare p1 p2 =
+    compare (i1 `shiftR` max 0 (l1 - l2)) (i2 `shiftR` max 0 (l2 - l1))
+      <> compare l1 l2
+   where
+    (i1, l1) = toInteger' p1
+    (i2, l2) = toInteger' p2
+    toInteger' (Path w l)    = (toInteger w, l)
+    toInteger' (BigPath i l) = (i, l)
 
 emptyPath :: Path
 emptyPath = Path 0 0
 
 pathSnoc :: Path -> Word8 -> Path
-pathSnoc (Path i l) b = Path ((i `shiftL` 1) .|. fromIntegral b) (l + 1)
+pathSnoc (Path w l) b
+  | l < 64 = Path ((w `shiftL` 1) .|. fromIntegral b) (l + 1)
+  | otherwise = BigPath ((toInteger w `shiftL` 1) .|. fromIntegral b) (l + 1)
+pathSnoc (BigPath i l) b = BigPath ((i `shiftL` 1) .|. fromIntegral b) (l + 1)
 
 data Match =
    Match { matchBytes    :: !ByteString
@@ -86,11 +99,14 @@ addChoice !b = Set.map (\m -> m{ matchPath = pathSnoc (matchPath m) b })
 -- (smaller-path) match: their futures are identical, and a
 -- backtracking matcher would explore the preferred one first.
 dedup :: Set Match -> Set Match
-dedup = snd . Set.foldl' step (Set.empty, Set.empty)
+dedup ms
+  | Set.size ms <= 1 = ms
+  | otherwise = Set.fromDistinctAscList (go Set.empty (Set.toAscList ms))
  where
-  step (!seen, !out) m
-    | stateKey m `Set.member` seen = (seen, out)
-    | otherwise = (Set.insert (stateKey m) seen, Set.insert m out)
+  go _ [] = []
+  go !seen (m:rest)
+    | stateKey m `Set.member` seen = go seen rest
+    | otherwise = m : go (Set.insert (stateKey m) seen) rest
 
 mapMatching :: (Match -> Match) -> Set Match -> Set Match
 mapMatching f = Set.filter ((>= 0) . matchOffset) . Set.map f
