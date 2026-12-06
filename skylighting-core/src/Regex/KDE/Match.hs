@@ -93,7 +93,7 @@ stateKey m = (matchOffset m, matchCaptures m)
 
 -- append a choice to the path of every match
 addChoice :: Word8 -> Set Match -> Set Match
-addChoice !b = Set.map (\m -> m{ matchPath = pathSnoc (matchPath m) b })
+addChoice !b = Set.mapMonotonic (\m -> m{ matchPath = pathSnoc (matchPath m) b })
 
 -- Discard any match whose state coincides with that of a preferred
 -- (smaller-path) match: their futures are identical, and a
@@ -108,8 +108,15 @@ dedup ms
     | stateKey m `Set.member` seen = go seen rest
     | otherwise = m : go (Set.insert (stateKey m) seen) rest
 
+-- The paths of the matches in a set are prefix-free, and every
+-- operation only extends them, so the results of running a regex on
+-- each match separately are ordered like the matches themselves.
+concatMapMatches :: (Match -> Set Match) -> Set Match -> Set Match
+concatMapMatches f =
+  Set.fromDistinctAscList . concatMap (Set.toAscList . f) . Set.toAscList
+
 mapMatching :: (Match -> Match) -> Set Match -> Set Match
-mapMatching f = Set.filter ((>= 0) . matchOffset) . Set.map f
+mapMatching f = Set.filter ((>= 0) . matchOffset) . Set.mapMonotonic f
 
 -- we take the n best matches to avoid pathological slowdown
 sizeLimit :: Int
@@ -133,11 +140,10 @@ exec cgs dir (Lazy re) = -- Lazy is only applied to MatchSome (see Compile)
 exec cgs dir (Possessive re) =
   -- commit to the first match (in backtracking order) of re; its
   -- internal choices are forgotten, so the path is reset:
-  Set.foldl'
-    (\s m -> case Set.lookupMin (exec cgs dir re (Set.singleton m)) of
-               Nothing -> s
-               Just m' -> Set.insert m'{ matchPath = matchPath m } s)
-    mempty
+  concatMapMatches
+    (\m -> case Set.lookupMin (exec cgs dir re (Set.singleton m)) of
+             Nothing -> Set.empty
+             Just m' -> Set.singleton m'{ matchPath = matchPath m })
 exec cgs dir (MatchDynamic n) = -- if this hasn't been replaced, match literal
   exec cgs dir (MatchChar (== '%') <>
             mconcat (map (\c -> MatchChar (== c)) (show n)))
@@ -146,14 +152,13 @@ exec _ _ AssertBeginning = Set.filter (\m -> matchOffset m == 0)
 exec cgs _ (AssertPositive dir regex) =
   -- assertions are atomic: only the captures of the first match (in
   -- backtracking order) of the assertion are kept, as in PCRE:
-  Set.foldl'
-    (\s m -> case Set.lookupMin (exec cgs dir regex (Set.singleton m)) of
-               Nothing -> s
-               Just m' -> Set.insert
-                            m'{ matchBytes = matchBytes m
-                              , matchOffset = matchOffset m
-                              , matchPath = matchPath m } s)
-    mempty
+  concatMapMatches
+    (\m -> case Set.lookupMin (exec cgs dir regex (Set.singleton m)) of
+             Nothing -> Set.empty
+             Just m' -> Set.singleton
+                          m'{ matchBytes = matchBytes m
+                            , matchOffset = matchOffset m
+                            , matchPath = matchPath m })
 exec cgs _ (AssertNegative dir regex) =
   Set.filter (\m -> null (exec cgs dir regex (Set.singleton m)))
 exec _ _ AssertWordBoundary = Set.filter atWordBoundary
@@ -190,9 +195,8 @@ exec cgs dir (MatchAlt r1 r2) = \ms ->
   dedup $ exec cgs dir r1 (addChoice 0 ms) <> exec cgs dir r2 (addChoice 1 ms)
 exec cgs dir (MatchSome re) = someLoop cgs dir re 0 1
 exec cgs dir (MatchCapture i re) =
-  Set.foldr Set.union Set.empty .
-   Set.map (\m ->
-     Set.map (captureDifference m) (exec cgs dir re (Set.singleton m)))
+  concatMapMatches (\m ->
+    Set.mapMonotonic (captureDifference m) (exec cgs dir re (Set.singleton m)))
  where
     captureDifference m m' =
       let len = matchOffset m' - matchOffset m
@@ -234,11 +238,12 @@ exec (active, cgs) dir (Subroutine i) =
       -- any input can never make progress: block re-entry at the same
       -- offset so that zero-progress recursion (e.g. `x|(?R)`) fails
       -- instead of looping forever.
-      dedup $ Set.unions
-        [ exec (Set.insert (i, matchOffset m) active, cgs) dir re'
-            (Set.singleton m)
-        | m <- Set.toList ms
-        , (i, matchOffset m) `Set.notMember` active ]
+      dedup $ concatMapMatches
+        (\m -> if (i, matchOffset m) `Set.member` active
+                  then Set.empty
+                  else exec (Set.insert (i, matchOffset m) active, cgs) dir re'
+                         (Set.singleton m))
+        ms
 
 -- Match one or more repetitions of a regex.  contB is the path code
 -- appended when continuing with another repetition, stopB the one
